@@ -2,3 +2,6 @@
 # Contains pairing certificates, private keys and user credentials - never commit.
 server/data.json
 server/data.json.*
+
+# Rust build output
+/target
