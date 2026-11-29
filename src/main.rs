@@ -29,7 +29,7 @@ use actix_web::{
     middleware::{self},
     web::{Data, scope},
 };
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
 use crate::{
     api::{
@@ -101,6 +101,8 @@ async fn main() {
 
     let guard = init_log(&config);
 
+    log_auto_pair_apis(&config);
+
     // Initialize crypto provider
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -112,6 +114,30 @@ async fn main() {
     }
 
     drop(guard);
+}
+
+/// Logs the configured automatic pairing pin apis so a missing or misconfigured
+/// environment variable is visible right at startup.
+fn log_auto_pair_apis(config: &Config) {
+    let moonlight = &config.moonlight;
+
+    if let Some(global) = moonlight.auto_pair.as_ref() {
+        info!("auto-pair: primary pin api {}", global.api_url);
+    }
+
+    for (index, host) in moonlight.auto_pair_hosts.iter().enumerate() {
+        info!(
+            "auto-pair: extra pin api #{} {} (host ids: {:?}, host names: {:?})",
+            index + 1,
+            host.config.api_url,
+            host.host_ids,
+            host.host_names
+        );
+    }
+
+    if moonlight.auto_pair.is_none() && moonlight.auto_pair_hosts.is_empty() {
+        warn!("auto-pair: no pin api configured, pairing will require the pin by hand");
+    }
 }
 
 fn init_log(config: &Config) -> Option<non_blocking::WorkerGuard> {
