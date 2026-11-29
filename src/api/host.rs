@@ -158,20 +158,27 @@ async fn pair_host(
 
     let pin = PairPin::new_random(&RustCryptoBackend)?;
 
-    // Release the host automatically by forwarding the pin to the Sunshine web api,
-    // so the user never has to type in the pairing code.
-    if let Some(auto_pair) = app
+    // Release the host automatically by forwarding the pin to every configured
+    // Sunshine web api, so the user never has to type in the pairing code.
+    let auto_pairs: Vec<_> = app
         .config()
         .moonlight
-        .auto_pair_for(request.host_id, &host_name)
+        .auto_pairs_for(request.host_id, &host_name)
+        .into_iter()
         .cloned()
-    {
+        .collect();
+    if !auto_pairs.is_empty() {
         let pin_str = pin.to_string();
         let device_name = app.config().moonlight.pair_device_name.clone();
 
-        spawn(async move {
-            crate::sunshine::auto_submit_pin(&auto_pair, &pin_str, &device_name).await;
-        });
+        for auto_pair in auto_pairs {
+            let pin_str = pin_str.clone();
+            let device_name = device_name.clone();
+
+            spawn(async move {
+                crate::sunshine::auto_submit_pin(&auto_pair, &pin_str, &device_name).await;
+            });
+        }
     }
 
     let (stream_response, stream_sender) =

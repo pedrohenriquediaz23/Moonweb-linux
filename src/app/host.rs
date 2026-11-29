@@ -452,20 +452,27 @@ impl Host {
 
         let host_name = self.storage_host(&app).await?.cache.name;
 
-        // Forward the pin to the Sunshine web api, exactly like the manual pairing
-        // endpoint does, so the host releases itself.
-        if let Some(auto_pair) = app
+        // Forward the pin to every configured Sunshine web api, exactly like the
+        // manual pairing endpoint does, so the host releases itself.
+        let auto_pairs: Vec<_> = app
             .config
             .moonlight
-            .auto_pair_for(self.id.0, &host_name)
+            .auto_pairs_for(self.id.0, &host_name)
+            .into_iter()
             .cloned()
-        {
+            .collect();
+        if !auto_pairs.is_empty() {
             let pin_str = pin.to_string();
             let device_name = app.config.moonlight.pair_device_name.clone();
 
-            spawn(async move {
-                crate::sunshine::auto_submit_pin(&auto_pair, &pin_str, &device_name).await;
-            });
+            for auto_pair in auto_pairs {
+                let pin_str = pin_str.clone();
+                let device_name = device_name.clone();
+
+                spawn(async move {
+                    crate::sunshine::auto_submit_pin(&auto_pair, &pin_str, &device_name).await;
+                });
+            }
         }
 
         self.pair(user, pin).await

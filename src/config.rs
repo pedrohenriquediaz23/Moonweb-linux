@@ -267,24 +267,46 @@ impl Default for MoonlightConfig {
 }
 
 impl MoonlightConfig {
-    /// Returns the pin api to use for a host: the first host specific
-    /// [AutoPairHostConfig] that matches (by id or by name), otherwise the global
-    /// [MoonlightConfig::auto_pair].
+    /// Every pin api that should receive the pin for a host: the global
+    /// [MoonlightConfig::auto_pair] (when set) plus every host specific
+    /// [AutoPairHostConfig] matching by id or by name.
     ///
-    /// Matching by name keeps working when the host id changes (for example after
-    /// a new version of the host regenerated its random mac address).
-    pub fn auto_pair_for(&self, host_id: u32, host_name: &str) -> Option<&AutoPairConfig> {
-        self.auto_pair_hosts
-            .iter()
-            .find(|entry| {
-                entry.host_ids.contains(&host_id)
-                    || entry
-                        .host_names
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(host_name))
-            })
-            .map(|entry| &entry.config)
-            .or(self.auto_pair.as_ref())
+    /// The pin is submitted to all of them because it is not known which Sunshine
+    /// instance holds the pending pair session. Matching by name keeps working when
+    /// the host id changes (for example after a new version of the host regenerated
+    /// its random mac address).
+    pub fn auto_pairs_for(&self, host_id: u32, host_name: &str) -> Vec<&AutoPairConfig> {
+        let mut configs: Vec<&AutoPairConfig> = Vec::new();
+
+        if let Some(global) = self.auto_pair.as_ref() {
+            configs.push(global);
+        }
+
+        for entry in &self.auto_pair_hosts {
+            let matches = entry.host_ids.contains(&host_id)
+                || entry
+                    .host_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(host_name));
+
+            if matches {
+                configs.push(&entry.config);
+            }
+        }
+
+        // Skip duplicated api urls so the same pin is not submitted twice.
+        let mut seen: Vec<String> = Vec::new();
+        configs.retain(|config| {
+            let url = config.api_url.trim_end_matches('/').to_string();
+            if seen.contains(&url) {
+                false
+            } else {
+                seen.push(url);
+                true
+            }
+        });
+
+        configs
     }
 }
 
