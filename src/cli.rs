@@ -6,8 +6,8 @@ use std::{
 use crate::{
     api::bindings::RtcIceServer,
     config::{
-        Config, ConfigSsl, ForwardedHeaders, PortRange, WebRtcNat1To1IceCandidateType,
-        WebRtcNat1To1Mapping,
+        AutoPairConfig, Config, ConfigSsl, ForwardedHeaders, PortRange,
+        WebRtcNat1To1IceCandidateType, WebRtcNat1To1Mapping,
     },
 };
 use clap::{Args, Parser, Subcommand};
@@ -112,6 +112,43 @@ pub struct CliConfig {
     /// Overwrites `log.log_file_path`.
     #[arg(long, env = "LOG_FILE")]
     pub log_file: Option<String>,
+    /// Patrol the Sunshine pin api: base url of the Sunshine web ui (for example "https://pin.example.com").
+    /// When set, the pairing pin is submitted automatically and never has to be typed in.
+    #[arg(long, env = "SUNSHINE_PIN_API_URL")]
+    pub sunshine_pin_api_url: Option<String>,
+    /// Basic auth username used to submit the pairing pin to the Sunshine pin api.
+    #[arg(long, env = "SUNSHINE_PIN_API_USERNAME")]
+    pub sunshine_pin_api_username: Option<String>,
+    /// Basic auth password used to submit the pairing pin to the Sunshine pin api.
+    #[arg(long, env = "SUNSHINE_PIN_API_PASSWORD")]
+    pub sunshine_pin_api_password: Option<String>,
+    /// Secondary pin api base url, used for every host (in addition to the primary one).
+    #[arg(long, env = "SUNSHINE_PIN_API_URL_2")]
+    pub sunshine_pin_api_url_2: Option<String>,
+    /// Basic auth username used to submit the pairing pin to the secondary pin api.
+    #[arg(long, env = "SUNSHINE_PIN_API_USERNAME_2")]
+    pub sunshine_pin_api_username_2: Option<String>,
+    /// Basic auth password used to submit the pairing pin to the secondary pin api.
+    #[arg(long, env = "SUNSHINE_PIN_API_PASSWORD_2")]
+    pub sunshine_pin_api_password_2: Option<String>,
+    /// Tertiary pin api base url, used for every host (in addition to the primary one).
+    #[arg(long, env = "SUNSHINE_PIN_API_URL_3")]
+    pub sunshine_pin_api_url_3: Option<String>,
+    /// Basic auth username used to submit the pairing pin to the tertiary pin api.
+    #[arg(long, env = "SUNSHINE_PIN_API_USERNAME_3")]
+    pub sunshine_pin_api_username_3: Option<String>,
+    /// Basic auth password used to submit the pairing pin to the tertiary pin api.
+    #[arg(long, env = "SUNSHINE_PIN_API_PASSWORD_3")]
+    pub sunshine_pin_api_password_3: Option<String>,
+    /// Quaternary pin api base url, used for every host (in addition to the primary one).
+    #[arg(long, env = "SUNSHINE_PIN_API_URL_4")]
+    pub sunshine_pin_api_url_4: Option<String>,
+    /// Basic auth username used to submit the pairing pin to the quaternary pin api.
+    #[arg(long, env = "SUNSHINE_PIN_API_USERNAME_4")]
+    pub sunshine_pin_api_username_4: Option<String>,
+    /// Basic auth password used to submit the pairing pin to the quaternary pin api.
+    #[arg(long, env = "SUNSHINE_PIN_API_PASSWORD_4")]
+    pub sunshine_pin_api_password_4: Option<String>,
     /// Disables the STUN ice server which are bundled by default.
     /// This only disables the generation of them in the first config.
     /// After the config.json has been generated the ice servers in the config will be used regardless if this is set.
@@ -182,6 +219,38 @@ impl CliConfig {
         }
         if let Some(log_file) = self.log_file {
             config.log.file_path = Some(log_file);
+        }
+        if let Some(api_url) = self.sunshine_pin_api_url {
+            config.moonlight.auto_pair = Some(AutoPairConfig {
+                api_url,
+                username: self.sunshine_pin_api_username.unwrap_or_default(),
+                password: self.sunshine_pin_api_password.unwrap_or_default(),
+                device_name: None,
+            });
+        }
+        if let Some(api_url) = self.sunshine_pin_api_url_2 {
+            config.moonlight.auto_pair_extra.push(AutoPairConfig {
+                api_url,
+                username: self.sunshine_pin_api_username_2.unwrap_or_default(),
+                password: self.sunshine_pin_api_password_2.unwrap_or_default(),
+                device_name: None,
+            });
+        }
+        if let Some(api_url) = self.sunshine_pin_api_url_3 {
+            config.moonlight.auto_pair_extra.push(AutoPairConfig {
+                api_url,
+                username: self.sunshine_pin_api_username_3.unwrap_or_default(),
+                password: self.sunshine_pin_api_password_3.unwrap_or_default(),
+                device_name: None,
+            });
+        }
+        if let Some(api_url) = self.sunshine_pin_api_url_4 {
+            config.moonlight.auto_pair_extra.push(AutoPairConfig {
+                api_url,
+                username: self.sunshine_pin_api_username_4.unwrap_or_default(),
+                password: self.sunshine_pin_api_password_4.unwrap_or_default(),
+                device_name: None,
+            });
         }
         if self.disable_default_webrtc_ice_servers {
             config

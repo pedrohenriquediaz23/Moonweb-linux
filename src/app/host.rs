@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::api::bindings::{self, DetailedHost, HostOwner, HostState, PairStatus, UndetailedHost};
-use actix_web::web::Bytes;
+use actix_web::{rt::spawn, web::Bytes};
 use moonlight_common::{
     crypto::rustcrypto::RustCryptoBackend,
     error::Error as MoonlightError,
@@ -15,6 +15,7 @@ use moonlight_common::{
         server_info::ServerInfoResponse,
     },
 };
+use tracing::{info, warn};
 
 use crate::app::{
     AppError, AppInner, AppRef, RequestClient,
@@ -77,6 +78,36 @@ impl Host {
     #[allow(dead_code)]
     pub fn id(&self) -> HostId {
         self.id
+    }
+
+    /// A `401` means the host rejected our stored certificate, which happens when
+    /// it was unpaired in Sunshine. From then on the stored pairing is useless.
+    fn is_stale_certificate(err: &MoonlightError) -> bool {
+        matches!(err, MoonlightError::StatusCode { code: 401, .. })
+    }
+
+    /// Drops the stored pairing without requiring a user, so a stale certificate
+    /// can be cleared from within a host request.
+    async fn clear_pairing_storage(&mut self) -> Result<(), AppError> {
+        let app = self.app.access()?;
+
+        self.cache_storage = None;
+        self.cache_host_info = None;
+
+        app.storage
+            .modify_host(
+                self.id,
+                StorageHostModify {
+                    pair_info: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // The host was unpaired, so any autologin link must stop working.
+        app.autologin.clear().await;
+
+        Ok(())
     }
 
     async fn can_use(&self, user: &mut AuthenticatedUser) -> Result<(), AppError> {
@@ -168,12 +199,25 @@ impl Host {
         )?;
 
         if let Some(pair_info) = host_data.pair_info {
-            host.set_identity(
-                ClientIdentifier::from_pem(pair_info.client_certificate),
-                ClientSecret::from_pem(pair_info.client_private_key),
-                ServerIdentifier::from_pem(pair_info.server_certificate),
-            )
-            .await?;
+            // `set_identity` also refreshes the cached host info over https. When
+            // the host no longer accepts our certificate (e.g. after an
+            // "unpair all" in Sunshine) that refresh fails with a `401`, but the
+            // identity is already stored before the refresh. That failure must
+            // not abort the request, otherwise the caller never sees the `401` on
+            // the actual request and cannot detect/repair the stale certificate.
+            if let Err(err) = host
+                .set_identity(
+                    ClientIdentifier::from_pem(pair_info.client_certificate),
+                    ClientSecret::from_pem(pair_info.client_private_key),
+                    ServerIdentifier::from_pem(pair_info.server_certificate),
+                )
+                .await
+            {
+                warn!(
+                    "failed to refresh host {:?} with the stored identity: {err}",
+                    self.id
+                );
+            }
         }
 
         Ok(f(self, &Arc::new(host)).await)
@@ -207,6 +251,17 @@ impl Host {
             Err(err) => Err(err.into()),
         }
     }
+    /// Requests the server info with the currently stored identity, returning the
+    /// raw moonlight error so the caller can react to a stale certificate.
+    async fn fetch_host_info(
+        &mut self,
+        app: &AppInner,
+        user: &mut AuthenticatedUser,
+    ) -> Result<Result<ServerInfoResponse, MoonlightError>, AppError> {
+        self.use_request_client(app, user, async |_this, host| host.server_info().await)
+            .await
+    }
+
     // None = Offline
     async fn host_info(
         &mut self,
@@ -221,17 +276,31 @@ impl Host {
             return Ok(Some(cache.clone()));
         }
 
-        self.use_request_client(app, user, async |this, host| {
-            let info = match this.is_offline(host.server_info().await) {
-                Ok(Some(value)) => value,
-                err => return err,
-            };
+        match self.fetch_host_info(app, user).await? {
+            Ok(info) => {
+                self.cache_host_info = Some((user_id, info.clone()));
 
-            this.cache_host_info = Some((user_id, info.clone()));
+                Ok(Some(info))
+            }
+            Err(err) if Self::is_stale_certificate(&err) => {
+                // The host rejected our stored certificate, which happens when it
+                // was unpaired in Sunshine. Drop the pairing and retry without it,
+                // so the host keeps its id and pairs again automatically.
+                if let Err(err) = self.clear_pairing_storage().await {
+                    warn!("failed to clear the stale pairing of host {:?}: {err}", self.id);
+                }
 
-            Ok(Some(info))
-        })
-        .await?
+                match self.fetch_host_info(app, user).await? {
+                    Ok(info) => {
+                        self.cache_host_info = Some((user_id, info.clone()));
+
+                        Ok(Some(info))
+                    }
+                    Err(err) => self.is_offline(Err(err)),
+                }
+            }
+            Err(err) => self.is_offline(Err(err)),
+        }
     }
 
     pub async fn undetailed_host(
@@ -348,6 +417,92 @@ impl Host {
         match self.host_info(&app, user).await? {
             Some(info) => Ok(PairStatus::from_paired(info.paired)),
             None => Ok(PairStatus::NotPaired),
+        }
+    }
+
+    /// Makes sure the host is paired, pairing automatically when it is not.
+    ///
+    /// Together with the automatic pin submission this keeps connecting fully
+    /// unattended: the user never has to pair a host by hand.
+    pub async fn ensure_paired(&mut self, user: &mut AuthenticatedUser) -> Result<(), AppError> {
+        let app = self.app.access()?;
+
+        // Check whether the stored certificate is still accepted by the host.
+        // `/serverinfo` is queried over plain http, so it can report the host as
+        // paired even after an "unpair all" in Sunshine made our stored
+        // certificate stale. Only an authenticated https request reveals that.
+        if self.has_valid_pairing(&app, user).await? {
+            return Ok(());
+        }
+
+        info!(
+            "host {:?} has no valid pairing (unpaired or stale certificate), pairing again",
+            self.id
+        );
+
+        // Drop a stale/rejected certificate so pairing starts from scratch.
+        if let Err(err) = self.clear_pairing_storage().await {
+            warn!(
+                "failed to clear the stale pairing of host {:?}: {err}",
+                self.id
+            );
+        }
+
+        let pin = PairPin::new_random(&RustCryptoBackend)?;
+
+        let host_name = self.storage_host(&app).await?.cache.name;
+
+        // Forward the pin to every configured Sunshine web api, exactly like the
+        // manual pairing endpoint does, so the host releases itself.
+        let auto_pairs: Vec<_> = app
+            .config
+            .moonlight
+            .auto_pairs_for(self.id.0, &host_name)
+            .into_iter()
+            .cloned()
+            .collect();
+        if !auto_pairs.is_empty() {
+            let pin_str = pin.to_string();
+            let device_name = app.config.moonlight.pair_device_name.clone();
+
+            for auto_pair in auto_pairs {
+                let pin_str = pin_str.clone();
+                let device_name = device_name.clone();
+
+                spawn(async move {
+                    crate::sunshine::auto_submit_pin(&auto_pair, &pin_str, &device_name).await;
+                });
+            }
+        }
+
+        self.pair(user, pin).await
+    }
+
+    /// Whether the certificate stored for this host is still accepted by it.
+    ///
+    /// Returns `Ok(false)` when there is no pairing at all or the host rejected
+    /// the certificate (`401`, e.g. after an "unpair all" in Sunshine). Network
+    /// errors keep the pairing intact so a host that is only temporarily offline
+    /// is not unpaired by mistake.
+    async fn has_valid_pairing(
+        &mut self,
+        app: &AppInner,
+        user: &mut AuthenticatedUser,
+    ) -> Result<bool, AppError> {
+        let storage = self.storage_host(app).await?;
+
+        if storage.pair_info.is_none() {
+            return Ok(false);
+        }
+
+        match self
+            .use_request_client(app, user, async |_this, host| host.app_list().await)
+            .await?
+        {
+            Ok(_) => Ok(true),
+            Err(err) if Self::is_stale_certificate(&err) => Ok(false),
+            Err(MoonlightError::NotPaired) => Ok(false),
+            Err(_) => Ok(true),
         }
     }
 

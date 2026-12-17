@@ -339,6 +339,30 @@ impl AuthenticatedUser {
             return Err(AppError::Forbidden);
         }
 
+        let app = self.app.access()?;
+
+        // Reuse the host that already uses this address and port. Adding the same
+        // host again (for example after rebooting the machine) then keeps the same
+        // id instead of generating a new random one.
+        for (host_id, host) in app
+            .storage
+            .list_user_hosts(StorageQueryHosts { user_id: self.id })
+            .await?
+        {
+            let Some(host) = host else {
+                continue;
+            };
+
+            if host.address == address && host.http_port == http_port {
+                return Ok(Host {
+                    app: self.app.clone(),
+                    id: host_id,
+                    cache_storage: Some(host),
+                    cache_host_info: None,
+                });
+            }
+        }
+
         let unique_id = self.host_unique_id().await?;
 
         let client = RequestClient::with_defaults()?;
@@ -360,8 +384,6 @@ impl AuthenticatedUser {
             }
             Err(err) => return Err(err.into()),
         };
-
-        let app = self.app.access()?;
 
         let host = app
             .storage

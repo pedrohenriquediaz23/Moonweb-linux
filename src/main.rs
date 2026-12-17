@@ -29,10 +29,14 @@ use actix_web::{
     middleware::{self},
     web::{Data, scope},
 };
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
 use crate::{
-    api::api_service,
+    api::{
+        api_service,
+        autologin::{autologin_middleware, autologin_service},
+        host_id::host_id_service,
+    },
     app::App,
     cli::{Cli, Command},
     human_json::preprocess_human_json,
@@ -46,6 +50,7 @@ mod web;
 mod cli;
 mod config;
 mod human_json;
+mod sunshine;
 
 #[actix_web::main]
 async fn main() {
@@ -96,6 +101,8 @@ async fn main() {
 
     let guard = init_log(&config);
 
+    log_auto_pair_apis(&config);
+
     // Initialize crypto provider
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -107,6 +114,37 @@ async fn main() {
     }
 
     drop(guard);
+}
+
+/// Logs the configured automatic pairing pin apis so a missing or misconfigured
+/// environment variable is visible right at startup.
+fn log_auto_pair_apis(config: &Config) {
+    let moonlight = &config.moonlight;
+
+    if let Some(global) = moonlight.auto_pair.as_ref() {
+        info!("auto-pair: primary pin api {}", global.api_url);
+    }
+
+    for (index, extra) in moonlight.auto_pair_extra.iter().enumerate() {
+        info!("auto-pair: extra pin api #{} {}", index + 1, extra.api_url);
+    }
+
+    for (index, host) in moonlight.auto_pair_hosts.iter().enumerate() {
+        info!(
+            "auto-pair: extra pin api #{} {} (host ids: {:?}, host names: {:?})",
+            index + 1,
+            host.config.api_url,
+            host.host_ids,
+            host.host_names
+        );
+    }
+
+    if moonlight.auto_pair.is_none()
+        && moonlight.auto_pair_extra.is_empty()
+        && moonlight.auto_pair_hosts.is_empty()
+    {
+        warn!("auto-pair: no pin api configured, pairing will require the pin by hand");
+    }
 }
 
 fn init_log(config: &Config) -> Option<non_blocking::WorkerGuard> {
@@ -280,6 +318,7 @@ async fn start(config: Config) -> Result<(), anyhow::Error> {
                 .service(
                     scope(&url_path_prefix)
                         .app_data(app.clone())
+                        .wrap(middleware::from_fn(autologin_middleware))
                         .wrap(
                             middleware::DefaultHeaders::new()
                                 .add((
@@ -290,6 +329,8 @@ async fn start(config: Config) -> Result<(), anyhow::Error> {
                                 .add(("Expires", "0")),
                         )
                         .service(api_service())
+                        .service(host_id_service())
+                        .service(autologin_service())
                         .service(web_config_js_service())
                         .service(web_service()),
                 )

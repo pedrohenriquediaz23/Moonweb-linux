@@ -245,6 +245,19 @@ pub struct MoonlightConfig {
     pub default_http_port: u16,
     #[serde(default = "default_pair_device_name")]
     pub pair_device_name: String,
+    /// If set, the pairing pin is submitted to the Sunshine web api automatically
+    /// instead of having to be typed in manually.
+    #[serde(default)]
+    pub auto_pair: Option<AutoPairConfig>,
+    /// Pin api overrides for specific hosts. When the host id matches an entry
+    /// here, that entry is used instead of [MoonlightConfig::auto_pair].
+    #[serde(default)]
+    pub auto_pair_hosts: Vec<AutoPairHostConfig>,
+    /// Additional pin apis that receive the pin for every host, alongside
+    /// [MoonlightConfig::auto_pair]. Configured through `SUNSHINE_PIN_API_URL_3`
+    /// and `SUNSHINE_PIN_API_URL_4`.
+    #[serde(default)]
+    pub auto_pair_extra: Vec<AutoPairConfig>,
 }
 
 impl Default for MoonlightConfig {
@@ -252,8 +265,88 @@ impl Default for MoonlightConfig {
         Self {
             default_http_port: default_moonlight_http_port(),
             pair_device_name: default_pair_device_name(),
+            auto_pair: None,
+            auto_pair_hosts: Vec::new(),
+            auto_pair_extra: Vec::new(),
         }
     }
+}
+
+impl MoonlightConfig {
+    /// Every pin api that should receive the pin for a host: the global
+    /// [MoonlightConfig::auto_pair] (when set) plus every host specific
+    /// [AutoPairHostConfig] matching by id or by name.
+    ///
+    /// The pin is submitted to all of them because it is not known which Sunshine
+    /// instance holds the pending pair session. Matching by name keeps working when
+    /// the host id changes (for example after a new version of the host regenerated
+    /// its random mac address).
+    pub fn auto_pairs_for(&self, host_id: u32, host_name: &str) -> Vec<&AutoPairConfig> {
+        let mut configs: Vec<&AutoPairConfig> = Vec::new();
+
+        if let Some(global) = self.auto_pair.as_ref() {
+            configs.push(global);
+        }
+
+        for extra in &self.auto_pair_extra {
+            configs.push(extra);
+        }
+
+        for entry in &self.auto_pair_hosts {
+            let matches = entry.host_ids.contains(&host_id)
+                || entry
+                    .host_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(host_name));
+
+            if matches {
+                configs.push(&entry.config);
+            }
+        }
+
+        // Skip duplicated api urls so the same pin is not submitted twice.
+        let mut seen: Vec<String> = Vec::new();
+        configs.retain(|config| {
+            let url = config.api_url.trim_end_matches('/').to_string();
+            if seen.contains(&url) {
+                false
+            } else {
+                seen.push(url);
+                true
+            }
+        });
+
+        configs
+    }
+}
+
+/// Automatically releases a Sunshine host by submitting the pairing pin to its web api.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoPairConfig {
+    /// Base url of the Sunshine web ui, for example `https://pin.grupofusioncloud.site`.
+    /// The pin is posted to `{api_url}/api/pin`.
+    pub api_url: String,
+    /// Basic auth username of the Sunshine web ui.
+    pub username: String,
+    /// Basic auth password of the Sunshine web ui.
+    pub password: String,
+    /// Device name submitted together with the pin. Defaults to [MoonlightConfig::pair_device_name].
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+/// A pin api used only for specific hosts, overriding [MoonlightConfig::auto_pair].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoPairHostConfig {
+    /// Host ids this configuration applies to.
+    #[serde(default)]
+    pub host_ids: Vec<u32>,
+    /// Host names this configuration applies to (case insensitive). Preferred over
+    /// [AutoPairHostConfig::host_ids] because the name survives a host id change.
+    #[serde(default)]
+    pub host_names: Vec<String>,
+    #[serde(flatten)]
+    pub config: AutoPairConfig,
 }
 
 fn default_moonlight_http_port() -> u16 {

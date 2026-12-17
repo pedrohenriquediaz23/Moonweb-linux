@@ -194,6 +194,7 @@ fn migrate_v2_to_v3(old: V2) -> V3 {
             })
             .collect(),
         hosts: old.hosts,
+        stable_host_ids: Default::default(),
         roles,
         default_role_id: None,
         default_user_id: None,
@@ -208,6 +209,11 @@ pub struct V3 {
     pub users: HashMap<u32, V3User>,
     #[serde(deserialize_with = "de_int_key")]
     pub hosts: HashMap<u32, V2Host>,
+    /// Remembers which host id belongs to each machine (keyed by its MAC, or its
+    /// address when the MAC is unknown). This keeps the host id stable when a
+    /// host is unpaired and added again instead of assigning a random new id.
+    #[serde(default)]
+    pub stable_host_ids: HashMap<String, u32>,
     #[serde(deserialize_with = "de_int_key")]
     pub roles: HashMap<u32, V3Role>,
     #[serde(default)]

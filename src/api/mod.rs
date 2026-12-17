@@ -33,7 +33,9 @@ pub(super) mod bindings_ext;
 
 pub mod app;
 pub mod auth;
+pub mod autologin;
 pub mod host;
+pub mod host_id;
 pub mod role;
 pub mod settings;
 pub mod stream;

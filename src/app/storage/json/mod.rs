@@ -50,6 +50,7 @@ pub struct JsonStorage {
     session_expiration_checker: JoinHandle<()>,
     // IMPORTANT: only lock those mutexes in descending order to prevent deadlocks
     users: RwLock<HashMap<u32, RwLock<V3User>>>,
+    stable_host_ids: RwLock<HashMap<String, u32>>,
     hosts: RwLock<HashMap<u32, RwLock<V2Host>>>,
     roles: RwLock<HashMap<u32, RwLock<V3Role>>>,
     sessions: RwLock<HashMap<SessionToken, Session>>,
@@ -110,6 +111,7 @@ impl JsonStorage {
             session_expiration_checker,
             hosts: Default::default(),
             users: Default::default(),
+            stable_host_ids: Default::default(),
             roles: Default::default(),
             sessions: Default::default(),
             default_role_id: Default::default(),
@@ -169,6 +171,7 @@ impl JsonStorage {
 
         {
             let mut users = self.users.write().await;
+            let mut stable_host_ids = self.stable_host_ids.write().await;
             let mut hosts = self.hosts.write().await;
             let mut roles = self.roles.write().await;
             let mut default_role_id = self.default_role_id.write().await;
@@ -179,6 +182,7 @@ impl JsonStorage {
                 .into_iter()
                 .map(|(id, user)| (id, RwLock::new(user)))
                 .collect();
+            *stable_host_ids = data.stable_host_ids;
             *hosts = data
                 .hosts
                 .into_iter()
@@ -191,6 +195,22 @@ impl JsonStorage {
                 .collect();
             *default_role_id = data.default_role_id;
             *default_user_id = data.default_user_id;
+
+            // Backfill the stable id map from the hosts already on disk so the ids
+            // of existing hosts survive a remove/re-add even before the map was
+            // ever written by `add_host`.
+            for (id, host) in hosts.iter() {
+                let host = host.read().await;
+
+                let key = match &host.cache.mac {
+                    Some(mac) => {
+                        serde_json::to_string(mac).unwrap_or_else(|_| host.address.clone())
+                    }
+                    None => host.address.clone(),
+                };
+
+                stable_host_ids.entry(key).or_insert(*id);
+            }
         }
 
         Ok(())
@@ -198,6 +218,7 @@ impl JsonStorage {
     async fn store(&self) {
         let json = {
             let users = self.users.read().await;
+            let stable_host_ids = self.stable_host_ids.read().await;
             let hosts = self.hosts.read().await;
             let roles = self.roles.read().await;
             let default_role_id = self.default_role_id.read().await;
@@ -227,6 +248,7 @@ impl JsonStorage {
             Json::V3(V3 {
                 users: users_json,
                 hosts: hosts_json,
+                stable_host_ids: stable_host_ids.clone(),
                 roles: roles_json,
                 default_role_id: *default_role_id,
                 default_user_id: *default_user_id,
@@ -739,16 +761,35 @@ impl Storage for JsonStorage {
             },
         };
 
+        // Keep the host id stable across an unpair. Unpairing a host in Sunshine
+        // may make it disappear from the list and have to be added again, which
+        // used to assign a brand new random id. Remember which id belongs to this
+        // machine (keyed by its MAC when known, otherwise by its address) so the
+        // same id is reused instead of being reset.
+        let stable_key = match &host.cache.mac {
+            Some(mac) => serde_json::to_string(mac).unwrap_or_else(|_| host.address.clone()),
+            None => host.address.clone(),
+        };
+
+        let mut stable_host_ids = self.stable_host_ids.write().await;
         let mut hosts = self.hosts.write().await;
 
-        let mut id;
-        loop {
-            id = random_number()?;
+        let id = match stable_host_ids.get(&stable_key).copied() {
+            Some(id) => id,
+            None => {
+                let mut id;
+                loop {
+                    id = random_number()?;
 
-            if !hosts.contains_key(&id) {
-                break;
+                    if !hosts.contains_key(&id) {
+                        break;
+                    }
+                }
+                stable_host_ids.insert(stable_key, id);
+                id
             }
-        }
+        };
+
         hosts.insert(id, RwLock::new(host.clone()));
 
         self.force_write();

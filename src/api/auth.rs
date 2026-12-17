@@ -11,6 +11,7 @@ use actix_web::{
 };
 use futures::future::{Ready, ready};
 use std::{pin::Pin, time::Duration};
+use tracing::warn;
 
 use crate::app::{
     App, AppError,
@@ -45,18 +46,12 @@ fn extract_user_auth(req: &HttpRequest) -> Result<UserAuth, AppError> {
         Ok(UserAuth::ForwardedHeaders {
             username: username.to_string(),
         })
-    } else if let Some(bearer) = req.headers().get("Authorization") {
+    } else if let Some(bearer) = req.headers().get("Authorization")
+        && let Ok(bearer) = bearer.to_str()
+        && let Some(token_str) = bearer.strip_prefix("Bearer")
+    {
         // Look for bearer
-        let Ok(bearer) = bearer.to_str() else {
-            return Err(AppError::BearerMalformed);
-        };
-
-        let token_str = bearer
-            .strip_prefix("Bearer")
-            .ok_or(AppError::AuthorizationNotBearer)?
-            .trim();
-
-        let token = SessionToken::decode(token_str)?;
+        let token = SessionToken::decode(token_str.trim())?;
 
         Ok(UserAuth::Session(token))
     } else if let Some(cookie) = req.cookie(COOKIE_SESSION_TOKEN_NAME) {
@@ -138,6 +133,12 @@ async fn login(
     };
 
     let session_expiration = app.config().web_server.session_cookie_expiration;
+
+    // Unpairing a host in Sunshine invalidates the certificate stored here, so
+    // every login starts with a clean pairing state.
+    if let Err(err) = app.reset_all_host_pairings().await {
+        warn!("failed to reset the host pairings on login: {err}");
+    }
 
     let session = user.new_session(session_expiration).await?;
     let mut session_bytes = [0; _];

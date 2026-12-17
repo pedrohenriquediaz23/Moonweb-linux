@@ -3,6 +3,7 @@ use std::{
     io, mem,
     ops::Deref,
     sync::{Arc, Weak},
+    time::Duration,
 };
 
 use crate::{
@@ -23,18 +24,20 @@ use tracing::{error, info, warn};
 
 use crate::app::{
     auth::{SessionToken, UserAuth},
-    host::HostId,
+    autologin::{AutologinStore, AutologinToken},
+    host::{Host, HostId},
     password::StoragePassword,
     role::{Role, RoleId},
     storage::{
-        Either, Storage, StorageHostModify, StorageRoleAdd, StorageRoleDefaultSettings,
-        StorageRolePermissions, StorageUserAdd, create_storage,
+        Either, Storage, StorageHostModify, StorageQueryHosts, StorageRoleAdd,
+        StorageRoleDefaultSettings, StorageRolePermissions, StorageUserAdd, create_storage,
     },
     stream::{Stream, StreamId},
     user::{Admin, AuthenticatedUser, RoleType, User, UserId},
 };
 
 pub mod auth;
+pub mod autologin;
 pub mod host;
 pub mod password;
 pub mod role;
@@ -65,8 +68,6 @@ pub enum AppError {
     HostNotFound,
     #[error("the host was already paired")]
     HostPaired,
-    #[error("the host must be paired for this action")]
-    HostNotPaired,
     #[error("the client doesn't support the required codecs")]
     WebRtcClientCodecNotSupported,
     #[error("the stream was already closed")]
@@ -84,12 +85,8 @@ pub enum AppError {
     #[error("the action is not allowed with the current privileges, 403")]
     Forbidden,
     // -- Bad Request
-    #[error("the authorization header is not a bearer")]
-    AuthorizationNotBearer,
     #[error("the custom header used to authorize is malformed")]
     HeaderAuthMalformed,
-    #[error("the authorization header is not a bearer")]
-    BearerMalformed,
     #[error("the password is empty")]
     PasswordEmpty,
     #[error("the password is empty")]
@@ -126,7 +123,6 @@ impl ResponseError for AppError {
             Self::HostNotFound => {
                 HttpResponse::new(StatusCode::NOT_FOUND).set_body(BoxBody::new("host not found"))
             }
-            Self::HostNotPaired => HttpResponse::new(StatusCode::FORBIDDEN),
             Self::HostPaired => HttpResponse::new(StatusCode::NOT_MODIFIED)
                 .set_body(BoxBody::new("host not paired")),
             Self::WebRtcClientCodecNotSupported => HttpResponse::new(StatusCode::BAD_REQUEST),
@@ -150,9 +146,7 @@ impl ResponseError for AppError {
             Self::RustCrypto(_) => HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR),
             Self::HeaderAuthDisabled => HttpResponse::new(StatusCode::UNAUTHORIZED),
             Self::Hex(_) => HttpResponse::new(StatusCode::BAD_REQUEST),
-            Self::AuthorizationNotBearer => HttpResponse::new(StatusCode::BAD_REQUEST),
             Self::HeaderAuthMalformed => HttpResponse::new(StatusCode::BAD_REQUEST),
-            Self::BearerMalformed => HttpResponse::new(StatusCode::BAD_REQUEST),
             Self::PasswordEmpty => HttpResponse::new(StatusCode::BAD_REQUEST),
             Self::UserNameEmpty => HttpResponse::new(StatusCode::BAD_REQUEST),
             Self::BadRequest => HttpResponse::new(StatusCode::BAD_REQUEST),
@@ -181,6 +175,7 @@ struct AppInner {
     storage: Arc<dyn Storage + Send + Sync>,
     app_image_cache: RwLock<HashMap<(UserId, HostId, AppId), Bytes>>,
     streams: RwLock<HashMap<StreamId, Stream>>,
+    autologin: AutologinStore,
 }
 
 pub type RequestClient = TokioHyperClient;
@@ -196,6 +191,7 @@ impl App {
             config,
             app_image_cache: Default::default(),
             streams: Default::default(),
+            autologin: Default::default(),
         };
         let inner = Arc::new(app);
 
@@ -485,8 +481,147 @@ impl App {
         Ok(users)
     }
 
+    /// Returns every host of every user paired with a user able to access it.
+    ///
+    /// Unlike [`App::all_users`] this does not require any authentication and is
+    /// meant for the password protected `/hostId` endpoint.
+    pub async fn all_user_hosts(&self) -> Result<Vec<(AuthenticatedUser, Host)>, AppError> {
+        let users = self.inner.storage.list_users().await?;
+
+        let user_ids = match users {
+            Either::Left(user_ids) => user_ids,
+            Either::Right(users) => users.into_iter().map(|user| user.id).collect(),
+        };
+
+        let mut result: Vec<(AuthenticatedUser, Host)> = Vec::new();
+
+        for user_id in user_ids {
+            let user = AuthenticatedUser {
+                inner: User {
+                    app: self.new_ref(),
+                    id: user_id,
+                    cache_storage: None,
+                },
+            };
+
+            let hosts = self
+                .inner
+                .storage
+                .list_user_hosts(StorageQueryHosts { user_id })
+                .await?;
+
+            for (host_id, storage) in hosts {
+                // Global hosts are returned for every user -> only keep them once.
+                if result.iter().any(|(_, host)| host.id() == host_id) {
+                    continue;
+                }
+
+                result.push((
+                    user.clone(),
+                    Host {
+                        app: self.new_ref(),
+                        id: host_id,
+                        cache_storage: storage,
+                        cache_host_info: None,
+                    },
+                ));
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Clears the stored pairing of every host so the next connection pairs
+    /// again from scratch. Unpairing a host in Sunshine invalidates the
+    /// certificate stored here, so this runs on every login.
+    pub async fn reset_all_host_pairings(&self) -> Result<(), AppError> {
+        let hosts = self.all_user_hosts().await?;
+
+        for (mut user, mut host) in hosts {
+            let host_id = host.id().0;
+
+            if let Err(err) = host
+                .modify(
+                    &mut user,
+                    StorageHostModify {
+                        pair_info: Some(None),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                warn!("failed to reset the pairing of host {host_id}: {err}");
+            }
+        }
+
+        // A link generated before an unpair must stop working right away.
+        self.inner.autologin.clear().await;
+
+        Ok(())
+    }
+
     pub async fn delete_session(&self, session: SessionToken) -> Result<(), AppError> {
         self.inner.storage.remove_session_token(session).await
+    }
+
+    /// Creates a session token for a user without requiring a password. Used by
+    /// the password protected autologin endpoint.
+    pub async fn create_session(
+        &self,
+        user_id: UserId,
+        expiration: Duration,
+    ) -> Result<SessionToken, AppError> {
+        Ok(self
+            .inner
+            .storage
+            .create_session_token(user_id, expiration)
+            .await?)
+    }
+
+    // -- Autologin
+
+    /// Creates a temporary token that logs a device in when opened.
+    pub async fn create_autologin_token(
+        &self,
+        user_id: UserId,
+        target: String,
+        lifetime: Duration,
+    ) -> Result<String, AppError> {
+        self.inner.autologin.create(user_id, target, lifetime).await
+    }
+
+    /// Returns the autologin token data while it is still valid.
+    pub async fn validate_autologin_token(&self, token: &str) -> Option<AutologinToken> {
+        self.inner.autologin.validate(token).await
+    }
+
+    /// Deletes a single autologin token, returning whether it existed.
+    pub async fn revoke_autologin_token(&self, token: &str) -> bool {
+        self.inner.autologin.revoke(token).await
+    }
+
+    /// Deletes every autologin token, returning how many were removed.
+    pub async fn revoke_all_autologin_tokens(&self) -> usize {
+        self.inner.autologin.clear().await
+    }
+
+    /// Returns any user, preferring the default one. Used by password protected
+    /// helper endpoints that do not run as a specific user.
+    pub async fn any_user(&self) -> Result<Option<User>, AppError> {
+        if let Some(user) = self.default_user().await? {
+            return Ok(Some(user));
+        }
+
+        let users = self.inner.storage.list_users().await?;
+        let user_id = match users {
+            Either::Left(user_ids) => user_ids.into_iter().next(),
+            Either::Right(users) => users.into_iter().next().map(|user| user.id),
+        };
+
+        match user_id {
+            Some(user_id) => Ok(Some(self.user_by_id(user_id).await?)),
+            None => Ok(None),
+        }
     }
 
     // -- Roles

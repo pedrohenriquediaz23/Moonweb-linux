@@ -150,11 +150,11 @@ async fn handle_ws(
     let host_id = HostId(stream_request.host_id);
     let mut host = user.host(host_id).await?;
 
-    let host = host.use_host(&mut user).await?;
+    // Pair automatically when the host is not paired yet, so opening a stream
+    // never requires a manual pairing.
+    host.ensure_paired(&mut user).await?;
 
-    if !host.is_paired().await.map_err(AppError::from)? {
-        return Err(AppError::HostNotPaired);
-    }
+    let host = host.use_host(&mut user).await?;
 
     // -- Get Apps
     let app_id = AppId(stream_request.app_id);

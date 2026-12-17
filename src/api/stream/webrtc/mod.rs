@@ -331,11 +331,12 @@ pub async fn webrtc_post(
 
     // Get host
     let mut host = user.host(host_id).await?;
-    let host = host.use_host(&mut user).await?;
 
-    if !host.is_paired().await? {
-        return Err(AppError::HostNotPaired);
-    }
+    // Pair automatically when the host is not paired yet, so opening a stream
+    // never requires a manual pairing.
+    host.ensure_paired(&mut user).await?;
+
+    let host = host.use_host(&mut user).await?;
 
     // Get app
     let app_id = AppId(session.app_id);
